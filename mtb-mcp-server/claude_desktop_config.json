@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "mtb": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "/path/to/junk-drawer/mtb-mcp-server",
+        "mtb-mcp-server"
+      ]
+    }
+  }
+}
