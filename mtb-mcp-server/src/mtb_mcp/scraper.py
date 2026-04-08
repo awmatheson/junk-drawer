@@ -21,17 +21,26 @@ from mtb_mcp import cache as _cache
 BASE_URL = "https://www.rootsandrain.com"
 SOURCE = "rootsandrain"
 
-# Browser-like headers to avoid 403s
+# Full browser header set. Sec-Fetch-* and the exact Accept string are what
+# a Chrome navigation actually sends — many simple WAFs check these.
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "en-US,en;q=0.5",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+    "Accept-Language": "en-GB,en;q=0.9",
     "Accept-Encoding": "gzip, deflate, br",
     "Connection": "keep-alive",
     "Upgrade-Insecure-Requests": "1",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Sec-Fetch-User": "?1",
+    "Sec-CH-UA": '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
+    "Sec-CH-UA-Mobile": "?0",
+    "Sec-CH-UA-Platform": '"Linux"',
+    "DNT": "1",
 }
 
 
@@ -95,16 +104,39 @@ def _year_from_url(url: str) -> Optional[int]:
     return int(m.group(1)) if m else None
 
 
+# Module-level session so cookies persist across requests in one MCP call
+# (the site may set a session cookie on first load that it expects to see)
+_session: httpx.Client | None = None
+
+
+def _get_session() -> httpx.Client:
+    global _session
+    if _session is None or _session.is_closed:
+        _session = httpx.Client(
+            headers=HEADERS,
+            follow_redirects=True,
+            timeout=15,
+            # Accept and store cookies automatically
+        )
+        # Warm up with the homepage so we have a valid session cookie + Referer
+        try:
+            _session.get(BASE_URL)
+        except Exception:
+            pass
+    return _session
+
+
 def _fetch(url: str) -> str:
-    """Fetch a URL, using the SQLite page cache."""
+    """Fetch a URL, using the SQLite page cache, then the persistent session."""
     cached = _cache.get_cached_page(url)
     if cached is not None:
         return cached
 
-    with httpx.Client(headers=HEADERS, follow_redirects=True, timeout=15) as client:
-        resp = client.get(url)
-        resp.raise_for_status()
-        html = resp.text
+    client = _get_session()
+    # Set Referer to the site root so it looks like in-site navigation
+    resp = client.get(url, headers={"Referer": BASE_URL + "/"})
+    resp.raise_for_status()
+    html = resp.text
 
     _cache.store_page(url, html, data_year=_year_from_url(url))
     return html

@@ -41,8 +41,19 @@ HEADERS = {
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "en-US,en;q=0.5",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+    "Accept-Language": "en-GB,en;q=0.9",
+    "Accept-Encoding": "gzip, deflate, br",
+    "Connection": "keep-alive",
+    "Upgrade-Insecure-Requests": "1",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Sec-Fetch-User": "?1",
+    "Sec-CH-UA": '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
+    "Sec-CH-UA-Mobile": "?0",
+    "Sec-CH-UA-Platform": '"Linux"',
+    "DNT": "1",
 }
 
 # Known competition slugs by year
@@ -69,17 +80,30 @@ class ChampResult:
     event_label: str  # e.g. "Men Elite Downhill"
 
 
+_session: httpx.Client | None = None
+
+
+def _get_session() -> httpx.Client:
+    global _session
+    if _session is None or _session.is_closed:
+        _session = httpx.Client(headers=HEADERS, follow_redirects=True, timeout=15)
+        try:
+            _session.get(BASE_URL)
+        except Exception:
+            pass
+    return _session
+
+
 def _fetch(url: str) -> str:
     cached = _cache.get_cached_page(url)
     if cached is not None:
         return cached
 
-    with httpx.Client(headers=HEADERS, follow_redirects=True, timeout=15) as client:
-        resp = client.get(url)
-        resp.raise_for_status()
-        html = resp.text
+    client = _get_session()
+    resp = client.get(url, headers={"Referer": BASE_URL + "/"})
+    resp.raise_for_status()
+    html = resp.text
 
-    # Extract year from URL for cache lifetime
     m = re.search(r"/(\d{4})/", url)
     data_year = int(m.group(1)) if m else None
     _cache.store_page(url, html, data_year=data_year)
