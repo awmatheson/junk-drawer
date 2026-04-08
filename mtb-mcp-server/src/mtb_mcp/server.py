@@ -15,7 +15,7 @@ from typing import Optional
 
 from mcp.server.fastmcp import FastMCP
 
-from mtb_mcp import scraper
+from mtb_mcp import cache, scraper, tissot
 
 mcp = FastMCP(
     "Roots & Rain MTB",
@@ -266,6 +266,114 @@ def compare_riders(
             "comparison": comparisons,
         }
     )
+
+
+# ---------------------------------------------------------------------------
+# World Championships (tissottiming.com)
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def get_world_champs_schedule(year: int) -> str:
+    """
+    Get the list of DH events for a UCI MTB World Championships year
+    from tissottiming.com (the official UCI timing provider).
+
+    World Championships are a separate, single event per year — distinct from
+    the World Cup series. Call this first to discover event/phase numbers,
+    then use get_world_champs_results to fetch actual results.
+
+    Args:
+        year: Championship year (e.g. 2024, 2023, 2022)
+    """
+    try:
+        events = tissot.get_world_champs_schedule(year)
+    except Exception as e:
+        return json.dumps({"error": str(e)})
+
+    return json.dumps({"year": year, "dh_events": events})
+
+
+@mcp.tool()
+def get_world_champs_results(
+    year: int,
+    event_number: int,
+    phase_number: int = 1,
+    category_filter: Optional[str] = None,
+) -> str:
+    """
+    Get full results for a UCI MTB World Championship DH event from tissottiming.com.
+
+    Args:
+        year: Championship year (e.g. 2024)
+        event_number: Event number from get_world_champs_schedule (e.g. 14)
+        phase_number: Phase number, usually 1 for finals (default: 1)
+        category_filter: Optional filter (e.g. "Men", "Women", "Elite", "Junior")
+
+    Returns ranked finishers with times, gaps, and nationalities.
+    """
+    try:
+        results = tissot.get_world_champs_results(
+            year, event_number, phase_number, category_filter
+        )
+    except Exception as e:
+        return json.dumps({"error": str(e)})
+
+    return json.dumps(
+        {
+            "year": year,
+            "event_number": event_number,
+            "phase_number": phase_number,
+            "total_results": len(results),
+            "results": [
+                {
+                    "position": r.position,
+                    "rider_name": r.rider_name,
+                    "nationality": r.nationality,
+                    "time": r.time,
+                    "gap": r.gap,
+                    "bib": r.bib,
+                    "category": r.category,
+                    "event_label": r.event_label,
+                }
+                for r in results
+            ],
+        }
+    )
+
+
+# ---------------------------------------------------------------------------
+# Cache management
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def get_cache_stats() -> str:
+    """
+    Show what's currently stored in the local SQLite cache.
+
+    Useful for understanding what data has already been fetched and won't
+    require a network request. Historical (past-season) data is cached
+    permanently; current-season data has a 24-hour TTL.
+    """
+    try:
+        stats = cache.get_cache_stats()
+    except Exception as e:
+        return json.dumps({"error": str(e)})
+    return json.dumps(stats)
+
+
+@mcp.tool()
+def invalidate_current_season_cache() -> str:
+    """
+    Clear cached data for the current season so it gets re-fetched fresh.
+
+    Use this at the start of a race weekend or after a new result is posted.
+    Historical (past-season) data is unaffected.
+    """
+    try:
+        deleted = cache.invalidate_current_season()
+    except Exception as e:
+        return json.dumps({"error": str(e)})
+    return json.dumps({"deleted_entries": deleted, "message": "Current season cache cleared."})
 
 
 def main():

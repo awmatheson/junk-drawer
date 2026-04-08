@@ -9,15 +9,17 @@ URL patterns:
 """
 
 import re
-import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import quote_plus
 
 import httpx
 from bs4 import BeautifulSoup
 
+from mtb_mcp import cache as _cache
+
 BASE_URL = "https://www.rootsandrain.com"
+SOURCE = "rootsandrain"
 
 # Browser-like headers to avoid 403s
 HEADERS = {
@@ -31,10 +33,6 @@ HEADERS = {
     "Connection": "keep-alive",
     "Upgrade-Insecure-Requests": "1",
 }
-
-# Simple time-based cache: {url: (timestamp, content)}
-_cache: dict[str, tuple[float, str]] = {}
-CACHE_TTL = 3600  # 1 hour
 
 
 @dataclass
@@ -91,25 +89,29 @@ class EventInfo:
             self.url = f"{BASE_URL}/event{self.event_id}/{self.slug}/results/"
 
 
-def _fetch(url: str, use_cache: bool = True) -> str:
-    """Fetch a URL with caching and rate limiting."""
-    if use_cache and url in _cache:
-        ts, content = _cache[url]
-        if time.time() - ts < CACHE_TTL:
-            return content
+def _year_from_url(url: str) -> Optional[int]:
+    """Extract a data year from a URL slug (e.g. /event.../2024-jun-15-...)."""
+    m = re.search(r"/(20\d{2})[/-]", url)
+    return int(m.group(1)) if m else None
+
+
+def _fetch(url: str) -> str:
+    """Fetch a URL, using the SQLite page cache."""
+    cached = _cache.get_cached_page(url)
+    if cached is not None:
+        return cached
 
     with httpx.Client(headers=HEADERS, follow_redirects=True, timeout=15) as client:
         resp = client.get(url)
         resp.raise_for_status()
-        content = resp.text
+        html = resp.text
 
-    _cache[url] = (time.time(), content)
-    return content
+    _cache.store_page(url, html, data_year=_year_from_url(url))
+    return html
 
 
 def _soup(url: str) -> BeautifulSoup:
-    html = _fetch(url)
-    return BeautifulSoup(html, "lxml")
+    return BeautifulSoup(_fetch(url), "lxml")
 
 
 def search_riders(name: str) -> list[RiderInfo]:
@@ -142,6 +144,26 @@ def search_riders(name: str) -> list[RiderInfo]:
     return results
 
 
+def _rider_results_to_dicts(results: list[RiderResult]) -> list[dict]:
+    return [
+        {
+            "event_name": r.event_name,
+            "event_id": r.event_id,
+            "event_slug": r.event_slug,
+            "date": r.date,
+            "category": r.category,
+            "position": r.position,
+            "time": r.time,
+            "event_url": r.event_url,
+        }
+        for r in results
+    ]
+
+
+def _dicts_to_rider_results(data: list[dict]) -> list[RiderResult]:
+    return [RiderResult(**d) for d in data]
+
+
 def get_rider_results(
     rider_id: int,
     rider_slug: str,
@@ -157,6 +179,14 @@ def get_rider_results(
         year: Optional filter to only return results from this year
         category_filter: Optional substring to filter category (e.g. "DH")
     """
+    entity_id = str(rider_id)
+    cached = _cache.get_cached_results(SOURCE, "rider_results", entity_id, year)
+    if cached is not None:
+        results = _dicts_to_rider_results(cached)
+        if category_filter:
+            results = [r for r in results if category_filter.lower() in r.category.lower()]
+        return results
+
     url = f"{BASE_URL}/rider{rider_id}/{rider_slug}/results/"
     soup = _soup(url)
 
@@ -196,6 +226,17 @@ def get_rider_results(
         # Fallback: look for result blocks/divs
         results = _parse_rider_results_fallback(soup, year, category_filter)
 
+    # Infer the most recent year in results to set cache lifetime
+    years = [int(r.date[:4]) for r in results if r.date and len(r.date) >= 4]
+    data_year = max(years) if years else None
+
+    _cache.store_results(
+        SOURCE, "rider_results", entity_id, _rider_results_to_dicts(results),
+        year_filter=year, data_year=data_year,
+    )
+
+    if category_filter:
+        results = [r for r in results if category_filter.lower() in r.category.lower()]
     return results
 
 
@@ -318,6 +359,28 @@ def _parse_rider_results_fallback(
     return results
 
 
+def _event_results_to_dicts(results: list[EventResult]) -> list[dict]:
+    return [
+        {
+            "position": r.position,
+            "rider_name": r.rider_name,
+            "rider_id": r.rider_id,
+            "rider_slug": r.rider_slug,
+            "time": r.time,
+            "gap": r.gap,
+            "team": r.team,
+            "country": r.country,
+            "category": r.category,
+            "rider_url": r.rider_url,
+        }
+        for r in results
+    ]
+
+
+def _dicts_to_event_results(data: list[dict]) -> list[EventResult]:
+    return [EventResult(**d) for d in data]
+
+
 def get_event_results(
     event_id: int,
     event_slug: str,
@@ -331,6 +394,15 @@ def get_event_results(
         event_slug: Slug portion of the URL
         category_filter: Optional substring to filter by category (e.g. "Men Elite")
     """
+    entity_id = str(event_id)
+    # Cache the full unfiltered result set; apply filter after
+    cached = _cache.get_cached_results(SOURCE, "event_results", entity_id)
+    if cached is not None:
+        results = _dicts_to_event_results(cached)
+        if category_filter:
+            results = [r for r in results if category_filter.lower() in r.category.lower()]
+        return results
+
     url = f"{BASE_URL}/event{event_id}/{event_slug}/results/"
     soup = _soup(url)
 
@@ -344,9 +416,6 @@ def get_event_results(
             continue
 
         if element.name == "table":
-            if category_filter and category_filter.lower() not in current_category.lower():
-                continue
-
             rows = element.find_all("tr")
             header = None
             for row in rows:
@@ -366,6 +435,14 @@ def get_event_results(
                 if result:
                     results.append(result)
 
+    data_year = _year_from_url(url)
+    _cache.store_results(
+        SOURCE, "event_results", entity_id,
+        _event_results_to_dicts(results), data_year=data_year,
+    )
+
+    if category_filter:
+        results = [r for r in results if category_filter.lower() in r.category.lower()]
     return results
 
 
@@ -450,6 +527,25 @@ def _parse_event_result_row(
     )
 
 
+def _events_to_dicts(events: list[EventInfo]) -> list[dict]:
+    return [
+        {
+            "event_id": e.event_id,
+            "slug": e.slug,
+            "name": e.name,
+            "date": e.date,
+            "location": e.location,
+            "discipline": e.discipline,
+            "url": e.url,
+        }
+        for e in events
+    ]
+
+
+def _dicts_to_events(data: list[dict]) -> list[EventInfo]:
+    return [EventInfo(**d) for d in data]
+
+
 def list_uci_dh_events(year: Optional[int] = None) -> list[EventInfo]:
     """
     List UCI DH MTB events from the Roots & Rain UCI organiser page.
@@ -457,6 +553,11 @@ def list_uci_dh_events(year: Optional[int] = None) -> list[EventInfo]:
     Args:
         year: Optional year filter
     """
+    entity_id = f"uci_dh_{year}" if year else "uci_dh_all"
+    cached = _cache.get_cached_results(SOURCE, "event_list", entity_id, year)
+    if cached is not None:
+        return _dicts_to_events(cached)
+
     url = f"{BASE_URL}/organiser21/uci/"
     soup = _soup(url)
 
@@ -505,6 +606,14 @@ def list_uci_dh_events(year: Optional[int] = None) -> list[EventInfo]:
 
     # Sort by date descending (most recent first)
     events.sort(key=lambda e: e.date, reverse=True)
+
+    # For a past year, cache is permanent; for current/unknown, 24h TTL applies
+    data_year = year if (year and year < _cache.CURRENT_YEAR) else None
+    _cache.store_results(
+        SOURCE, "event_list", entity_id,
+        _events_to_dicts(events), year_filter=year, data_year=data_year,
+    )
+
     return events
 
 
